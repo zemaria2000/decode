@@ -24,6 +24,7 @@ class BaseTree(ABC):
                  dataset: np.ndarray, 
                  targets: np.ndarray = None, 
                  target_probs: np.ndarray = None,
+                 n_classes: int = None,
                  scalerX = None, 
                  scalerY = None, 
                  feature_names: list = None, 
@@ -41,6 +42,7 @@ class BaseTree(ABC):
                 - dataset (np.ndarray): input dataset with features - not-normalised
                 - targets (np.ndarray): output dataset with targets - not-normalised - should be the predictions of the model for the input dataset
                 - target_probs (np.ndarray): output dataset with target probabilities - not-normalised - should be the probabilities of the model for the input dataset
+                - n_classes (int): number of original target classes (only relevant for classification problems)
                 - feature_names (list): list with all feature names for plotting purposes
                 - target_names (list): list with all target names for plotting purposes
                 - feature_types (list): list that defines numerical features - 'N' - and categorical features - 'C'. Categorical features will not be considered for normalisation
@@ -55,6 +57,7 @@ class BaseTree(ABC):
         self.dataset = dataset
         self.targets = targets
         self.target_probs = target_probs
+        self.n_classes = n_classes
         self.feature_names = feature_names
         self.target_names = target_names
         self.feature_types = feature_types
@@ -68,11 +71,6 @@ class BaseTree(ABC):
             raise KeyError("Model instance has not been passed")
         if self.dataset is None:
             raise KeyError("No input dataset has been provided")
-        if self.targets is None:
-            logger.warning("No target dataset has been provided. Will use model predictions instead")
-        if self.target_names is None:
-            logger.warning("No target names have been provided. Replaced by an ordered list of integers")
-            self.target_names = [f'Target {i}' for i in range(len(np.unique(targets)))]
         if self.feature_names is None:
             logger.warning("No feature names have been provided. Replaced by an ordered list of integers")
             self.feature_names = [f'Feature {i}' for i in range(dataset.shape[1])]
@@ -85,24 +83,94 @@ class BaseTree(ABC):
 
         # model predictions (hard-labels)
         if self.targets is None:
+            logger.warning("No target dataset has been provided. Will use model predictions instead")
             targets = self.model.predict(self.dataset)
             self.targets = self._postprocess_prediction(targets)
+        self.targets = np.asarray(self.targets)
         # Reshaping targets so that they have always 2 dimensions
         if len(self.targets.shape) == 1:
             self.targets = self.targets.reshape(-1, 1)
 
-        # model prediction probabilities (soft-labels)
-        if self.target_probs is None:
-            if hasattr(self.model, "predict_proba"):
+        if self.task == "classification":
+            self.targets = self.targets.astype(int)
+
+            # 1. Obtain raw target_probs if not provided and model supports predict_proba
+            if self.target_probs is None and hasattr(self.model, "predict_proba"):
                 self.target_probs = self.model.predict_proba(self.dataset)
+            if self.target_probs is not None:
+                self.target_probs = np.asarray(self.target_probs, dtype=float)
+                if self.target_probs.ndim == 1:
+                    self.target_probs = self.target_probs.reshape(-1, 1)
+
+            # 2. Resolve n_classes via priority order:
+            #    explicit n_classes -> len(target_names) -> target_probs.shape[1] -> len(model.classes_) -> hard targets
+            if self.n_classes is not None:
+                self.n_classes = int(self.n_classes)
+            elif self.target_names is not None:
+                self.n_classes = len(self.target_names)
+            elif self.target_probs is not None and self.target_probs.ndim == 2 and self.target_probs.shape[1] > 1:
+                self.n_classes = int(self.target_probs.shape[1])
+            elif hasattr(self.model, "classes_") and len(getattr(self.model, "classes_")) > 1:
+                self.n_classes = len(self.model.classes_)
+            elif self.target_probs is not None and self.target_probs.ndim == 2 and self.target_probs.shape[1] == 1:
+                self.n_classes = 2
             else:
-                logger.warning("Model does not have predict_proba method. Using hard predictions instead.")
-                classes = np.unique(self.targets)
-                self.target_probs = np.eye(len(classes), dtype = np.float32)[
-                    np.searchsorted(classes, np.asarray(self.targets).ravel())
+                t_flat = self.targets.ravel()
+                max_class = (int(np.max(t_flat)) + 1) if (t_flat.size > 0 and np.min(t_flat) >= 0) else 0
+                self.n_classes = max(max_class, len(np.unique(t_flat)), 2)
+
+            if self.target_probs is not None and self.target_probs.shape[1] > self.n_classes:
+                logger.warning(
+                    f"target_probs has {self.target_probs.shape[1]} columns, which exceeds n_classes={self.n_classes}. "
+                    f"Updating n_classes to {self.target_probs.shape[1]}."
+                )
+                self.n_classes = int(self.target_probs.shape[1])
+
+            if self.targets.size > 0 and np.min(self.targets) >= 0:
+                max_target_class = int(np.max(self.targets)) + 1
+                if max_target_class > self.n_classes:
+                    self.n_classes = max_target_class
+
+            # 3. Ensure target_names matches n_classes
+            if self.target_names is None:
+                logger.warning("No target names have been provided. Replaced by an ordered list of integers")
+                self.target_names = [f'Target {i}' for i in range(self.n_classes)]
+            elif len(self.target_names) < self.n_classes:
+                logger.warning(
+                    f"Provided target_names has length {len(self.target_names)} < n_classes ({self.n_classes}). "
+                    f"Extending target_names to match n_classes."
+                )
+                self.target_names = list(self.target_names) + [
+                    f'Target {i}' for i in range(len(self.target_names), self.n_classes)
                 ]
-        if self.task == "classification" and self.target_probs.ndim == 2:
+
+            # 4. Ensure target_probs has shape (n_samples, n_classes) and is normalized
+            if self.target_probs is None:
+                logger.warning("Model does not have predict_proba method. Using hard predictions instead.")
+                t_idx = np.clip(self.targets.ravel(), 0, self.n_classes - 1)
+                self.target_probs = np.eye(self.n_classes, dtype=np.float32)[t_idx]
+            elif self.target_probs.shape[1] < self.n_classes:
+                if (
+                    hasattr(self.model, "classes_")
+                    and len(self.model.classes_) == self.target_probs.shape[1]
+                    and np.all((np.asarray(self.model.classes_) >= 0) & (np.asarray(self.model.classes_) < self.n_classes))
+                ):
+                    full_probs = np.zeros((len(self.dataset), self.n_classes), dtype=float)
+                    full_probs[:, np.asarray(self.model.classes_, dtype=int)] = self.target_probs
+                    self.target_probs = full_probs
+                elif self.target_probs.shape[1] == 1 and self.n_classes == 2:
+                    p = np.clip(self.target_probs[:, 0], 0.0, 1.0)
+                    self.target_probs = np.column_stack((1.0 - p, p))
+                else:
+                    full_probs = np.zeros((len(self.dataset), self.n_classes), dtype=float)
+                    full_probs[:, :self.target_probs.shape[1]] = self.target_probs
+                    self.target_probs = full_probs
+
             self.target_probs = safe_normalize_probs(self.target_probs)
+        else:
+            if self.target_names is None:
+                logger.warning("No target names have been provided. Replaced by an ordered list of integers")
+                self.target_names = [f'Target {i}' for i in range(self.targets.shape[1])]
 
         # Resetting the tree
         self._reset_tree()
@@ -449,10 +517,17 @@ class BaseTree(ABC):
         """
         if isinstance(class_weights, str) and class_weights == 'balanced':
             # Computing the class weights based on the dataset + pre-computed formula (based on sklearn's one)
-            n_samples, n_classes = len(self.targets), len(np.unique(self.targets))
-            class_counts = np.bincount(self.targets.flatten().astype(int))
-            self.class_weights = {i: n_samples/(n_classes*class_counts[i]) for i in range(n_classes)}
-            self.class_weights = np.array([self.class_weights[i] for i in range(n_classes)])
+            n_samples = len(self.targets)
+            n_total_classes = getattr(self, "n_classes", None) or len(self.target_names)
+            class_counts = np.bincount(self.targets.flatten().astype(int), minlength=n_total_classes)
+            n_active_classes = int(np.sum(class_counts > 0))
+            if n_active_classes > 0:
+                self.class_weights = np.array([
+                    n_samples / (n_active_classes * class_counts[i]) if class_counts[i] > 0 else 0.0
+                    for i in range(n_total_classes)
+                ], dtype=float)
+            else:
+                self.class_weights = np.ones(n_total_classes, dtype=float)
         elif isinstance(class_weights, dict):
             self.class_weights = class_weights
         else:
@@ -482,6 +557,10 @@ class BaseTree(ABC):
                 - class_weights (str/dict/None): only relevant for classification problems. If 'str' and 'balanced', it will automatically compute the class weights based on the dataset. If 'dict', it will use the provided dictionary to weight each class accordingly
         """
 
+
+        if alpha is None:
+            alpha = 0.0  # NOTE: This is a temporary fix for the case when alpha is None. It should be handled more gracefully in the future.
+            
         logger.info(f"Starting the tree generation process")
         logger.debug(f"Parameters: max_depth={max_depth}, imp_threshold={imp_threshold}, n_steps={n_steps}, adaptive = {adaptive}, min_samples_split={min_samples_split}, min_impurity_decrease={min_impurity_decrease}, criterium={criterium}, alpha={alpha}")
 

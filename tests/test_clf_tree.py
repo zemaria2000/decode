@@ -84,6 +84,55 @@ class TestClassificationTree(unittest.TestCase):
                     atol=1e-12,
                 )
 
+    def test_single_predicted_class_and_n_classes(self):
+        # Simulate a model whose hard predictions on dataset contain only class 1 (out of 3 classes)
+        single_class_targets = np.ones(len(self.X), dtype=int)
+        raw_probs = self.model.predict_proba(self.X).copy()
+        # Ensure class 1 is always the argmax while preserving soft probability variation
+        raw_probs[:, 1] = np.maximum(raw_probs[:, 0], raw_probs[:, 2]) + 0.25
+        raw_probs = raw_probs / raw_probs.sum(axis=1, keepdims=True)
+
+        for TreeCls in (ClassificationTree, ClassificationTreeNumba):
+            # 1. Inferred n_classes from target_probs when targets has only 1 unique value
+            tree = TreeCls(
+                model=self.model,
+                dataset=self.X,
+                targets=single_class_targets,
+                target_probs=raw_probs,
+                use_logging=False,
+            )
+            self.assertEqual(tree.n_classes, 3)
+            self.assertEqual(len(tree.target_names), 3)
+
+            tree.fit(
+                max_depth=3,
+                adaptive=True,
+                criterium='soft_log_loss',
+                class_weights='balanced',
+            )
+            self.assertEqual(tree.CLASS[0], 1)
+            self.assertEqual(len(tree.CLASS_DIST[0]), 3)
+            preds = tree.predict(self.X)
+            self.assertTrue(np.all(preds == 1))
+            pruned = tree.prune_tree(by='depth', threshold=1)
+            self.assertIsInstance(tree.extract_prediction_path(self.X[0]), str)
+            self.assertTrue(max(pruned.DEPTH) <= 1)
+
+            # 2. Explicit n_classes with a model lacking predict_proba and predicting only class 2
+            class HardOnlyModel:
+                def predict(self, X):
+                    return np.full(len(X), 2, dtype=int)
+
+            t_hard = TreeCls(
+                model=HardOnlyModel(),
+                dataset=self.X,
+                n_classes=3,
+                use_logging=False,
+            )
+            self.assertEqual(t_hard.n_classes, 3)
+            self.assertEqual(t_hard.target_probs.shape, (len(self.X), 3))
+            self.assertEqual(len(t_hard.target_names), 3)
+
 
 if __name__ == '__main__':
     unittest.main()

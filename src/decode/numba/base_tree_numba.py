@@ -162,6 +162,9 @@ class BaseTreeNumba(_BaseTree):
         class_weights: Union[None, str, dict] = None,
         alpha: float = 0.5
     ):
+        if alpha is None:
+            alpha = 0.0  # NOTE: This is a temporary fix for the case when alpha is None. It should be handled more gracefully in the future.
+        
         logger.info("Starting the tree generation process")
         logger.debug(
             f"Parameters: max_depth={max_depth}, imp_threshold={imp_threshold}, n_steps={n_steps}, "

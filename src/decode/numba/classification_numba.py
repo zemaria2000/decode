@@ -51,21 +51,23 @@ def _parse_criterium(criterium, n_classes: int):
 
     if isinstance(criterium, tuple) and len(criterium) == 2:
         h_name, s_name = criterium
+        norm_gini = (1.0 - 1.0 / n_classes) if n_classes > 1 else 1.0
+        norm_log = np.log(n_classes) if n_classes > 1 else 1.0
         if h_name == 'gini':
-            h_code, h_norm = HARD_GINI, (1.0 - 1.0 / n_classes)
+            h_code, h_norm = HARD_GINI, norm_gini
         elif h_name == 'log_loss':
-            h_code, h_norm = HARD_LOGLOSS, np.log(n_classes)
+            h_code, h_norm = HARD_LOGLOSS, norm_log
         else:
             return None
 
         if s_name == 'soft_gini':
-            s_code, s_norm = SOFT_GINI, (1.0 - 1.0 / n_classes)
+            s_code, s_norm = SOFT_GINI, norm_gini
         elif s_name == 'soft_log_loss':
-            s_code, s_norm = SOFT_LOGLOSS, np.log(n_classes)
+            s_code, s_norm = SOFT_LOGLOSS, norm_log
         elif s_name == 'mutual_info':
-            s_code, s_norm = SOFT_MI_KL, np.log(n_classes)
+            s_code, s_norm = SOFT_MI_KL, norm_log
         elif s_name == 'brier':
-            s_code, s_norm = SOFT_BRIER, 2.0 * (1.0 - 1.0 / n_classes)
+            s_code, s_norm = SOFT_BRIER, 2.0 * norm_gini
         else:
             return None
         return h_code, s_code, float(h_norm), float(s_norm), True
@@ -150,11 +152,12 @@ def _bin_of(thr, t0, t1, x):
 @nb.njit(cache=True)
 def _hard_impurity_nb(cnt, weights, use_w, h_code, tmp):
     C = cnt.shape[0]
+    s = 0.0
     if use_w:
         for c in range(C):
             tmp[c] = weights[c] * cnt[c]
         s = _np_pairwise_sum(tmp, 0, C)
-    else:
+    if not use_w or s <= 0.0:
         tot = 0
         for c in range(C):
             tot += cnt[c]
@@ -395,7 +398,7 @@ class ClassificationTreeNumba(_ClassificationTree, BaseTreeNumba):
         if getattr(self, "class_weights", None) is not None:
             use_w = True
             weights = (
-                np.ascontiguousarray(list(self.class_weights.values()), dtype=np.float64)
+                np.ascontiguousarray([self.class_weights.get(i, 1.0) for i in range(n_classes)], dtype=np.float64)
                 if isinstance(self.class_weights, dict)
                 else np.ascontiguousarray(self.class_weights, dtype=np.float64)
             )

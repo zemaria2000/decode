@@ -21,6 +21,7 @@ class ClassificationTree(BaseTree):
                  dataset: np.ndarray = None, 
                  targets: np.ndarray = None, 
                  target_probs: np.ndarray = None,
+                 n_classes: int = None,
                  feature_names: list = None, 
                  target_names: list = None, 
                  feature_types: list = None, 
@@ -38,6 +39,7 @@ class ClassificationTree(BaseTree):
             dataset = dataset,
             targets = targets,
             target_probs = target_probs,
+            n_classes = n_classes,
             feature_names = feature_names,
             target_names = target_names,
             feature_types = feature_types,
@@ -89,6 +91,7 @@ class ClassificationTree(BaseTree):
         # 1. Vectorised hard-label bin impurities (when needed)
         if hard_crit is not None:
             hard_preds = preds.ravel().astype(np.int64) if preds.ndim == 1 else np.argmax(preds, axis=1)
+            _, hard_preds = np.unique(hard_preds, return_inverse=True)
             hist = np.bincount(
                 bin_idx * n_classes + hard_preds,
                 minlength=n_bins * n_classes
@@ -155,15 +158,19 @@ class ClassificationTree(BaseTree):
         if not is_tuple:
             scores_ok = hard_imp if hard_crit is not None else soft_imp
         else:
-            norm_hard = (1.0 - 1.0 / n_classes) if hard_crit == 'gini' else np.log(n_classes)
-            if soft_crit == 'soft_gini':
-                norm_soft = 1.0 - 1.0 / n_classes
-            elif soft_crit in ('soft_log_loss', 'mutual_info'):
-                norm_soft = np.log(n_classes)
-            elif soft_crit == 'js':
-                norm_soft = np.log(2.0)
-            elif soft_crit == 'brier':
-                norm_soft = 2.0 * (1.0 - 1.0 / n_classes)
+            if n_classes <= 1:
+                norm_hard = 1.0
+                norm_soft = 1.0
+            else:
+                norm_hard = (1.0 - 1.0 / n_classes) if hard_crit == 'gini' else np.log(n_classes)
+                if soft_crit == 'soft_gini':
+                    norm_soft = 1.0 - 1.0 / n_classes
+                elif soft_crit in ('soft_log_loss', 'mutual_info'):
+                    norm_soft = np.log(n_classes)
+                elif soft_crit == 'js':
+                    norm_soft = np.log(2.0)
+                elif soft_crit == 'brier':
+                    norm_soft = 2.0 * (1.0 - 1.0 / n_classes)
             scores_ok = alpha * (hard_imp / norm_hard) + (1.0 - alpha) * (soft_imp / norm_soft)
 
         # 4. Apply support factor across all valid bins at once
@@ -190,12 +197,14 @@ class ClassificationTree(BaseTree):
         class_counts = np.bincount(hard_preds, minlength=n_classes)
         if getattr(self, "class_weights", None) is not None:
             weights = (
-                np.asarray(list(self.class_weights.values()), dtype=float)
+                np.asarray([self.class_weights.get(i, 1.0) for i in range(n_classes)], dtype=float)
                 if isinstance(self.class_weights, dict)
                 else np.asarray(self.class_weights, dtype=float)
             )
             wc = weights * class_counts
-            return wc / wc.sum()
+            wc_sum = wc.sum()
+            if wc_sum > 0:
+                return wc / wc_sum
         return class_counts / class_counts.sum()
 
     def _soft_impurity(self, P: np.ndarray, soft_crit: str, eps: float = 1e-12) -> float:
@@ -268,23 +277,25 @@ class ClassificationTree(BaseTree):
         ## 4. HARD LABEL + SOFT LABEL HYBRID CRITERIA ##
         elif isinstance(criterium, tuple):
             probs = self._hard_probs(preds, n_classes)
+            norm_gini = (1.0 - 1.0 / n_classes) if n_classes > 1 else 1.0
+            norm_log = np.log(n_classes) if n_classes > 1 else 1.0
             if criterium[0] == 'gini':
-                hard_imp = gini(probs) / (1.0 - 1.0 / n_classes)
+                hard_imp = gini(probs) / norm_gini
             elif criterium[0] == 'log_loss':
-                hard_imp = log_loss(probs) / np.log(n_classes)
+                hard_imp = log_loss(probs) / norm_log
             else:
                 raise ValueError(f"Unknown hard criterium '{criterium[0]}'")
 
             P = preds if normalized else safe_normalize_probs(preds, eps=eps)
             raw_soft = self._soft_impurity(P, criterium[1], eps=eps)
             if criterium[1] == 'soft_gini':
-                soft_imp = raw_soft / (1.0 - 1.0 / n_classes)
+                soft_imp = raw_soft / norm_gini
             elif criterium[1] in ('soft_log_loss', 'mutual_info'):
-                soft_imp = raw_soft / np.log(n_classes)
+                soft_imp = raw_soft / norm_log
             elif criterium[1] == 'js':
                 soft_imp = raw_soft / np.log(2.0)
             elif criterium[1] == 'brier':
-                soft_imp = raw_soft / (2.0 * (1.0 - 1.0 / n_classes))
+                soft_imp = raw_soft / (2.0 * norm_gini)
             else:
                 raise ValueError(f"Unknown soft criterium '{criterium[1]}'")
 
@@ -298,7 +309,7 @@ class ClassificationTree(BaseTree):
                 - criterium (str): criterium for impurity calculation
         """
         # Auxiliary variable - class distribution for the original targets
-        target_dist = np.unique(self.targets, return_counts = True)[1]
+        target_dist = np.bincount(self.targets.ravel().astype(np.int64), minlength = len(self.target_names))
 
         ## Appending the necessary information
         self.N_NODE_SAMPLES.append(len(self.dataset))
@@ -348,7 +359,7 @@ class ClassificationTree(BaseTree):
         # node_imp = self._impurity_calculation(self.targets[dataset_idx] if criterium in ['gini', 'log_loss'] else self.target_probs[dataset_idx], criterium = criterium)
         node_imp = self._impurity_calculation(self.target_probs[dataset_idx], criterium = 'gini')
 
-        preds_dist = np.bincount(self.targets[dataset_idx].ravel(), minlength = len(self.target_names))
+        preds_dist = np.bincount(self.targets[dataset_idx].ravel().astype(np.int64), minlength = len(self.target_names))
         self.N_NODE_SAMPLES.append(len(dataset_idx))
         self.IMPURITY.append(node_imp)
         self.CLASS.append(np.argmax(preds_dist))
@@ -420,7 +431,7 @@ class ClassificationTree(BaseTree):
         """
 
         # 1. Making a prediction for our sample
-        pred, path = self.predict(sample, return_path = True) 
+        pred, path = self.predict(sample, return_paths = True) 
 
         # Auxiliary step
         sample = np.array(sample).reshape(1, -1)
