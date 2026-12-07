@@ -7,7 +7,7 @@ from pathlib import Path
 from .utils import *
 from abc import ABC, abstractmethod
 from typing import Union
-from .logger import logger
+from .logger import configure_logging, logger
 from munch import Munch
 import os, yaml
 import pandas as pd
@@ -24,6 +24,7 @@ class BaseTree(ABC):
                  dataset: np.ndarray, 
                  targets: np.ndarray = None, 
                  target_probs: np.ndarray = None,
+                 n_classes: int = None,
                  scalerX = None, 
                  scalerY = None, 
                  feature_names: list = None, 
@@ -41,6 +42,7 @@ class BaseTree(ABC):
                 - dataset (np.ndarray): input dataset with features - not-normalised
                 - targets (np.ndarray): output dataset with targets - not-normalised - should be the predictions of the model for the input dataset
                 - target_probs (np.ndarray): output dataset with target probabilities - not-normalised - should be the probabilities of the model for the input dataset
+                - n_classes (int): number of original target classes (only relevant for classification problems)
                 - feature_names (list): list with all feature names for plotting purposes
                 - target_names (list): list with all target names for plotting purposes
                 - feature_types (list): list that defines numerical features - 'N' - and categorical features - 'C'. Categorical features will not be considered for normalisation
@@ -55,6 +57,7 @@ class BaseTree(ABC):
         self.dataset = dataset
         self.targets = targets
         self.target_probs = target_probs
+        self.n_classes = n_classes
         self.feature_names = feature_names
         self.target_names = target_names
         self.feature_types = feature_types
@@ -62,16 +65,12 @@ class BaseTree(ABC):
         self.root_path = root_path
 
         np.random.seed(self.seed)
+        configure_logging(enabled=use_logging, level=log_level)
 
         if self.model is None:
             raise KeyError("Model instance has not been passed")
         if self.dataset is None:
             raise KeyError("No input dataset has been provided")
-        if self.targets is None:
-            raise KeyError("No output targets have been provided. Predictions will be manaully conducted...")
-        if self.target_names is None:
-            logger.warning("No target names have been provided. Replaced by an ordered list of integers")
-            self.target_names = [f'Target {i}' for i in range(len(np.unique(targets)))]
         if self.feature_names is None:
             logger.warning("No feature names have been provided. Replaced by an ordered list of integers")
             self.feature_names = [f'Feature {i}' for i in range(dataset.shape[1])]
@@ -84,68 +83,102 @@ class BaseTree(ABC):
 
         # model predictions (hard-labels)
         if self.targets is None:
+            logger.warning("No target dataset has been provided. Will use model predictions instead")
             targets = self.model.predict(self.dataset)
             self.targets = self._postprocess_prediction(targets)
+        self.targets = np.asarray(self.targets)
         # Reshaping targets so that they have always 2 dimensions
         if len(self.targets.shape) == 1:
             self.targets = self.targets.reshape(-1, 1)
 
-        # model prediction probabilities (soft-labels)
-        if self.target_probs is None:
-            if hasattr(self.model, "predict_proba"):
+        if self.task == "classification":
+            self.targets = self.targets.astype(int)
+
+            # 1. Obtain raw target_probs if not provided and model supports predict_proba
+            if self.target_probs is None and hasattr(self.model, "predict_proba"):
                 self.target_probs = self.model.predict_proba(self.dataset)
+            if self.target_probs is not None:
+                self.target_probs = np.asarray(self.target_probs, dtype=float)
+                if self.target_probs.ndim == 1:
+                    self.target_probs = self.target_probs.reshape(-1, 1)
+
+            # 2. Resolve n_classes via priority order:
+            #    explicit n_classes -> len(target_names) -> target_probs.shape[1] -> len(model.classes_) -> hard targets
+            if self.n_classes is not None:
+                self.n_classes = int(self.n_classes)
+            elif self.target_names is not None:
+                self.n_classes = len(self.target_names)
+            elif self.target_probs is not None and self.target_probs.ndim == 2 and self.target_probs.shape[1] > 1:
+                self.n_classes = int(self.target_probs.shape[1])
+            elif hasattr(self.model, "classes_") and len(getattr(self.model, "classes_")) > 1:
+                self.n_classes = len(self.model.classes_)
+            elif self.target_probs is not None and self.target_probs.ndim == 2 and self.target_probs.shape[1] == 1:
+                self.n_classes = 2
             else:
+                t_flat = self.targets.ravel()
+                max_class = (int(np.max(t_flat)) + 1) if (t_flat.size > 0 and np.min(t_flat) >= 0) else 0
+                self.n_classes = max(max_class, len(np.unique(t_flat)), 2)
+
+            if self.target_probs is not None and self.target_probs.shape[1] > self.n_classes:
+                logger.warning(
+                    f"target_probs has {self.target_probs.shape[1]} columns, which exceeds n_classes={self.n_classes}. "
+                    f"Updating n_classes to {self.target_probs.shape[1]}."
+                )
+                self.n_classes = int(self.target_probs.shape[1])
+
+            if self.targets.size > 0 and np.min(self.targets) >= 0:
+                max_target_class = int(np.max(self.targets)) + 1
+                if max_target_class > self.n_classes:
+                    self.n_classes = max_target_class
+
+            # 3. Ensure target_names matches n_classes
+            if self.target_names is None:
+                logger.warning("No target names have been provided. Replaced by an ordered list of integers")
+                self.target_names = [f'Target {i}' for i in range(self.n_classes)]
+            elif len(self.target_names) < self.n_classes:
+                logger.warning(
+                    f"Provided target_names has length {len(self.target_names)} < n_classes ({self.n_classes}). "
+                    f"Extending target_names to match n_classes."
+                )
+                self.target_names = list(self.target_names) + [
+                    f'Target {i}' for i in range(len(self.target_names), self.n_classes)
+                ]
+
+            # 4. Ensure target_probs has shape (n_samples, n_classes) and is normalized
+            if self.target_probs is None:
                 logger.warning("Model does not have predict_proba method. Using hard predictions instead.")
-                self.target_probs = self.targets
+                t_idx = np.clip(self.targets.ravel(), 0, self.n_classes - 1)
+                self.target_probs = np.eye(self.n_classes, dtype=np.float32)[t_idx]
+            elif self.target_probs.shape[1] < self.n_classes:
+                if (
+                    hasattr(self.model, "classes_")
+                    and len(self.model.classes_) == self.target_probs.shape[1]
+                    and np.all((np.asarray(self.model.classes_) >= 0) & (np.asarray(self.model.classes_) < self.n_classes))
+                ):
+                    full_probs = np.zeros((len(self.dataset), self.n_classes), dtype=float)
+                    full_probs[:, np.asarray(self.model.classes_, dtype=int)] = self.target_probs
+                    self.target_probs = full_probs
+                elif self.target_probs.shape[1] == 1 and self.n_classes == 2:
+                    p = np.clip(self.target_probs[:, 0], 0.0, 1.0)
+                    self.target_probs = np.column_stack((1.0 - p, p))
+                else:
+                    full_probs = np.zeros((len(self.dataset), self.n_classes), dtype=float)
+                    full_probs[:, :self.target_probs.shape[1]] = self.target_probs
+                    self.target_probs = full_probs
+
+            self.target_probs = safe_normalize_probs(self.target_probs)
+        else:
+            if self.target_names is None:
+                logger.warning("No target names have been provided. Replaced by an ordered list of integers")
+                self.target_names = [f'Target {i}' for i in range(self.targets.shape[1])]
 
         # Resetting the tree
         self._reset_tree()
 
-        # Defining storage settings
-        self._storage_settings()
-
         # Internal flag that states if the tree is for multi-output or single_output regression
         self.flag_multi_output = True if self.targets.shape[1] > 1 else False
 
-        if use_logging:
-            logger.setLevel(log_level)
-        else:
-            logger.info("User disabled logging for the tree")
-            logger.setLevel(logging.CRITICAL)
-
         logger.info("Initialised tree object")
-
-
-    #########################################################
-    #################### STORAGE FOLDERS ####################
-    #########################################################
-    def _storage_settings(self):
-        """
-            Simple internal function just to define some basic storage folders
-        """
-
-        # Resolving the paths
-        if self.root_path is not None:
-            root = Path(self.root_path).expanduser()
-            # If relative, resolve against cwd
-            if not root.is_absolute():
-                self.root = (cwd / root).resolve()
-        else:
-            cwd = os.getcwd()  # current working directory
-            default_root = cwd
-            self.root = default_root
-        
-        # Base folders for storage
-        self.storage = Munch()
-        self.storage.folders = Munch(
-            figs = os.path.join(self.root, "figures"),
-            results = os.path.join(self.root, "results"),
-            data = os.path.join(self.root, "datasets"),
-            logs = os.path.join(self.root, "logs")
-        )
-
-        # Creating the logs folders
-        os.makedirs(os.path.join(self.root, self.storage.folders.logs), exist_ok = True)
 
 
     #########################################################
@@ -241,7 +274,7 @@ class BaseTree(ABC):
     ###############################################################
 
     @abstractmethod
-    def _refine_step_bins(self, feature_data, preds, bin_idx, edges):
+    def _refine_step_bins(self, preds, bin_idx, edges, criterium='brier', min_bin=2, alpha=0.5, normalized=True):
         """ Subclass decides which bins to refine """
         pass
 
@@ -254,92 +287,75 @@ class BaseTree(ABC):
                             criterium: str = 'brier',
                             alpha: float = 0.5
                             ):
-        """
-            Generates discretization steps per feature.
-            - Numeric features:
-                * non-adaptive: histogram 'auto' bins or quantile bins
-                * adaptive: iteratively refines bins with high within-bin impurity, using model soft predictions
-            - Categorical features:
-                * uses midpoints between sorted unique integer-coded categories
-            Args:
-                - dataset_idx (np.ndarray): index, relative to the original dataset (self.dataset), of our current dataset to be assessed
-                - n_steps (str/int): 'auto' or int number of initial steps for numeric features
-                - adaptive (bool): whether to use adaptive bin refinement for numeric features
-                - refine_factor (int): factor by which to refine each selected bin
-                - n_refine (int): number of refinement iterations
-                - criterium (str): criterium used to score bins for refinement
-                
-            Returns
-                - step_info : dict
-                    step_info[feature] = {'min','max','median','steps'} for numeric
-                    step_info[feature] = {'steps'} for categorical
-        """
         step_info = {}
 
+        # Gather node features and predictions ONCE per node instead of per feature
+        X_node = self.dataset[dataset_idx]
+        if adaptive:
+            preds_source = self.target_probs if self.task == "classification" else self.targets
+            preds_all = preds_source[dataset_idx]
+            sub_qs = np.linspace(0.0, 1.0, refine_factor + 1)
+            min_bin = max(2, getattr(self, "min_samples_split", 2))
+        else:
+            preds_all = None
+            sub_qs = None
+            min_bin = 2
+
+        qs = np.linspace(0.0, 1.0, n_steps + 1) if isinstance(n_steps, int) else None
+
         for j, feature in enumerate(self.feature_names):
-            x = self.dataset[dataset_idx, j]
+            x = X_node[:, j]
 
             # HANDLING NUMERICAL FEATURES
             if self.feature_types[j] == "N":
-                
-                # Filter invalid values (keeps alignment with preds if adaptive)
+                # Filter invalid values (avoid copy when all values are finite)
                 finite_mask = np.isfinite(x)
-                x_f = x[finite_mask]
+                all_finite = bool(finite_mask.all())
+                x_f = x if all_finite else x[finite_mask]
 
                 # Basic stats (handle empty/constant cases)
                 if x_f.size == 0:
-                    step_info[feature] = {"min": np.nan, "max": np.nan, "median": np.nan, "steps": np.array([])}
+                    step_info[feature] = {"min": np.nan, "max": np.nan, "steps": np.array([])}
                     continue
 
-                # min, max, and median values
-                x_min = float(np.min(x_f))
-                x_max = float(np.max(x_f))
-                x_med = float(np.median(x_f))
-                step_info[feature] = {"min": x_min, "max": x_max, "median": x_med}
+                x_min = float(x_f.min())
+                x_max = float(x_f.max())
+                step_info[feature] = {"min": x_min, "max": x_max}
 
                 # Constant feature => no thresholds
                 if not np.isfinite(x_min) or not np.isfinite(x_max) or x_min == x_max:
                     step_info[feature]["steps"] = np.array([])
                     continue
 
-                # Generating the initial edges for feature binning
-                if isinstance(n_steps, int):
-                    # Quantile-based initial edges
-                    qs = np.linspace(0.0, 1.0, n_steps + 1)
-                    edges = np.unique(np.quantile(x_f, qs))[1:-1]
-                else:
-                    # Histogram auto bins by default
-                    _, bin_edges = np.histogram(x_f, bins = "auto")
-                    edges = bin_edges[1:-1]
+                # Sort once when adaptive (or reuse for initial quantile edges)
+                srt = np.sort(x_f) if adaptive else None
 
-                # Reassuring that edges are larger than min and lower than max
-                edges = np.unique(np.sort(edges))
+                # Generating the initial edges for feature binning
+                if qs is not None:
+                    # Quantile-based initial edges
+                    q_edges = sorted_quantile_linear(srt, qs) if srt is not None else np.quantile(x_f, qs)
+                    edges = np.unique(q_edges)[1:-1]
+                else:
+                    # Edge-only histogram call (skips counting samples into bins)
+                    edges = np.unique(np.histogram_bin_edges(x_f, bins="auto")[1:-1])
+
+                # Reassuring that edges are strictly inside (min, max)
                 edges = edges[(edges > x_min) & (edges < x_max)]
 
-                # Non-adaptive case: just store edges
-                if not adaptive:
+                # Non-adaptive or empty edges: store and continue
+                if not adaptive or edges.size == 0:
                     step_info[feature]["steps"] = edges
                     continue
 
                 # ADAPTIVE CASE: iteratively refine bins with high impurity
-                preds_all = self.target_probs[dataset_idx]
-                preds_f = preds_all[finite_mask]
-
-                # If no valid edges, nothing to refine (but keep empty)
-                if edges.size == 0:
-                    step_info[feature]["steps"] = edges
-                    continue
-
-                # Minimum number of samples per bin to consider for refinement
-                min_bin = max(2, getattr(self, "min_samples_split", 2))
+                preds_f = preds_all if all_finite else preds_all[finite_mask]
 
                 for _ in range(n_refine):
-                    # Assign each sample to a current bin
-                    bin_idx = np.digitize(x_f, edges, right = True)
+                    # Equivalent to np.digitize(x_f, edges, right=True) without wrapper overhead
+                    bin_idx = np.searchsorted(edges, x_f, side="left")
 
-                    # Score bins and choose which to refine
                     refine_bins = self._refine_step_bins(
-                        preds = preds_f,          
+                        preds = preds_f,
                         bin_idx = bin_idx,
                         edges = edges,
                         min_bin = min_bin,
@@ -351,34 +367,34 @@ class BaseTree(ABC):
                         break
 
                     new_edges = edges.tolist()
+                    n_edges = len(edges)
 
                     for b in refine_bins:
-                        # Refine exactly this bin (avoid boundary logic bugs)
-                        mask_b = (bin_idx == b)
-                        if int(np.sum(mask_b)) < 2:
+                        # Locate bin `b` slice in O(log N) on pre-sorted `srt`
+                        lo = -np.inf if b == 0 else edges[b - 1]
+                        hi = np.inf if b == n_edges else edges[b]
+                        s0 = np.searchsorted(srt, lo, side="right")  # srt > lo
+                        s1 = np.searchsorted(srt, hi, side="right")  # srt <= hi
+                        if s1 - s0 < 2:
                             continue
 
-                        # Split this bin locally using quantiles
-                        sub_qs = np.linspace(0.0, 1.0, refine_factor + 1)
-                        sub_edges = np.quantile(x_f[mask_b], sub_qs)[1:-1]
+                        # Compute sub-bin quantiles in O(refine_factor) without masking or re-sorting
+                        sub_edges = sorted_quantile_linear(srt[s0:s1], sub_qs)[1:-1]
                         new_edges.extend(sub_edges.tolist())
 
-                    # Update edges: unique, sorted, inside (min,max)
-                    edges = np.unique(np.sort(np.array(new_edges, dtype=float)))
+                    # Update edges: unique, sorted, inside (min, max)
+                    edges = np.unique(np.array(new_edges, dtype=float))
                     edges = edges[(edges > x_min) & (edges < x_max)]
 
-                    # If refinement adds nothing new, stop
                     if edges.size == 0:
                         break
 
                 step_info[feature]["steps"] = edges
 
-
             # In case we are dealing with a categorical feature
             elif self.feature_types[j] == 'C':
                 unique_vals = np.unique(x).astype(int)
-                step_info[feature] = {}
-                step_info[feature]['steps'] = (unique_vals[:-1] + unique_vals[1:]) / 2
+                step_info[feature] = {'steps': (unique_vals[:-1] + unique_vals[1:]) / 2}
 
             else:
                 raise ValueError(f"Unknown feature type '{self.feature_types[j]}' for feature '{feature}'")
@@ -391,11 +407,11 @@ class BaseTree(ABC):
     ##################################################################
 
     @abstractmethod
-    def _impurity_calculation(self, preds: np.ndarray, alpha: float, criterium: str = 'default'):
+    def _impurity_calculation(self, preds: np.ndarray, alpha: float, criterium: str = 'soft_log_loss'):
         """ Impurity calculation handled by the subclass """
         pass
 
-    def _candidate_score(self, dataset_idx: np.ndarray, feature_idx: int, feature_values: np.ndarray, criterium: str = 'default', alpha: float = 0.5):
+    def _candidate_score(self, dataset_idx: np.ndarray, feature_idx: int, feature_values: np.ndarray, criterium: str = 'soft_log_loss', alpha: float = 0.5):
         """
             Auxiliary function that automatically calculates the candidate score for a particular split of the dataset
             Args:
@@ -439,7 +455,7 @@ class BaseTree(ABC):
 
         # Global impurity decreases + checking their compliance with the min_impurity_decrease criterium
         global_impurity_decreases = (n_samples/len(self.dataset))*candidate_scores
-        candidate_scores[global_impurity_decreases <= self.min_impurity_decrease] = np.nan
+        candidate_scores[global_impurity_decreases < self.min_impurity_decrease] = np.nan
 
         # Returning the scores for all possible feature values
         scores = np.full(len(feature_values), np.nan)
@@ -447,13 +463,13 @@ class BaseTree(ABC):
 
         return scores 
 
-    def execute_trial(self, dataset_idx: np.ndarray, step_info: dict, criterium: str = 'default', alpha: float = 0.5):
+    def execute_trial(self, dataset_idx: np.ndarray, step_info: dict, criterium: str = 'soft_log_loss', alpha: float = 0.5):
         """
             Executes a new trial for each feature and its steps, based on the providade dataset
             Args:
                 - dataset_idx (np.ndarray): index, relative to the original dataset (self.dataset), of our current dataset to be assessed
                 - step_info (dict): dictionary with the feature steps information
-                - criterium (str): str that defines the choosing criterium - "default" by default 
+                - criterium (str): str that defines the choosing criterium - "soft_log_loss" by default 
             Returns:
                 - score_list (list): list of tuples that contemplates (feature_idx, feature_value, candidate_score) for each individual step in each feature considered
         """         
@@ -476,8 +492,8 @@ class BaseTree(ABC):
             return None
         
         # Sort by candidate score (last column)
-        sorted_list = score_list[score_list[:, -1].argsort()[::-1]]
-        return sorted_list[0]
+        best_idx = int(np.argmax(np.round(score_list[:, -1], 12)))
+        return score_list[best_idx]
     
 
     ###################################################################
@@ -501,10 +517,17 @@ class BaseTree(ABC):
         """
         if isinstance(class_weights, str) and class_weights == 'balanced':
             # Computing the class weights based on the dataset + pre-computed formula (based on sklearn's one)
-            n_samples, n_classes = len(self.targets), len(np.unique(self.targets))
-            class_counts = np.bincount(self.targets.flatten().astype(int))
-            self.class_weights = {i: n_samples/(n_classes*class_counts[i]) for i in range(n_classes)}
-            self.class_weights = np.array([self.class_weights[i] for i in range(n_classes)])
+            n_samples = len(self.targets)
+            n_total_classes = getattr(self, "n_classes", None) or len(self.target_names)
+            class_counts = np.bincount(self.targets.flatten().astype(int), minlength=n_total_classes)
+            n_active_classes = int(np.sum(class_counts > 0))
+            if n_active_classes > 0:
+                self.class_weights = np.array([
+                    n_samples / (n_active_classes * class_counts[i]) if class_counts[i] > 0 else 0.0
+                    for i in range(n_total_classes)
+                ], dtype=float)
+            else:
+                self.class_weights = np.ones(n_total_classes, dtype=float)
         elif isinstance(class_weights, dict):
             self.class_weights = class_weights
         else:
@@ -518,7 +541,7 @@ class BaseTree(ABC):
             adaptive: bool = False,
             min_samples_split: int = 2,
             min_impurity_decrease: float = 0.0,
-            criterium: str = 'default',
+            criterium: str = 'soft_log_loss',
             class_weights: Union[None, str, dict] = None,
             alpha: float = 0.5):
         """
@@ -534,6 +557,10 @@ class BaseTree(ABC):
                 - class_weights (str/dict/None): only relevant for classification problems. If 'str' and 'balanced', it will automatically compute the class weights based on the dataset. If 'dict', it will use the provided dictionary to weight each class accordingly
         """
 
+
+        if alpha is None:
+            alpha = 0.0  # NOTE: This is a temporary fix for the case when alpha is None. It should be handled more gracefully in the future.
+            
         logger.info(f"Starting the tree generation process")
         logger.debug(f"Parameters: max_depth={max_depth}, imp_threshold={imp_threshold}, n_steps={n_steps}, adaptive = {adaptive}, min_samples_split={min_samples_split}, min_impurity_decrease={min_impurity_decrease}, criterium={criterium}, alpha={alpha}")
 
