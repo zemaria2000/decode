@@ -24,6 +24,9 @@ SOFT_GINI = 1
 SOFT_MI_KL = 2      # mutual_info and kl: H(meanP) - mean(H(P_i))
 SOFT_BRIER = 3      # brier: mean(||P_i||^2) - ||meanP||^2
 SOFT_PERFECT = 4    # *_perfect: sample-wise distance to 1-hot
+SOFT_JS = 5         # js: mean(JS(P_i || meanP)) via separable 1D marginal probability histograms
+
+JS_PROB_BINS = 65   # 65 grid points (step 1/64) with exact 0.0 / 0.5 / 1.0 endpoints & linear interpolation
 
 _LOG2 = np.log(2.0)
 
@@ -45,6 +48,8 @@ def _parse_criterium(criterium, n_classes: int):
             return HARD_NONE, SOFT_MI_KL, 1.0, 1.0, False
         if criterium == 'brier':
             return HARD_NONE, SOFT_BRIER, 1.0, 1.0, False
+        if criterium == 'js':
+            return HARD_NONE, SOFT_JS, 1.0, 1.0, False
         if criterium in ('soft_label_distance_perfect', 'brier_perfect', 'kl_perfect', 'js_perfect'):
             return HARD_NONE, SOFT_PERFECT, 1.0, 1.0, False
         return None
@@ -68,6 +73,8 @@ def _parse_criterium(criterium, n_classes: int):
             s_code, s_norm = SOFT_MI_KL, norm_log
         elif s_name == 'brier':
             s_code, s_norm = SOFT_BRIER, 2.0 * norm_gini
+        elif s_name == 'js':
+            s_code, s_norm = SOFT_JS, _LOG2
         else:
             return None
         return h_code, s_code, float(h_norm), float(s_norm), True
@@ -350,14 +357,253 @@ def node_scores_parallel(
 
 
 ###############################################################################
+##### NUMBA SEPARABLE 1D MARGINAL PROBABILITY HISTOGRAM KERNELS FOR JS ########
+###############################################################################
+
+@nb.njit(cache=True)
+def _js_impurity_from_hist_nb(hist_js, sum_p, sum_s, n_sub, grid, tmp):
+    """
+    Compute mean_i JS(P_i || meanP) using the per-class separable rewrite:
+        I_JS(S) = -sum_c (1/n) sum_i m_{i,c} log(m_{i,c}) - 0.5 * mean(H(P_i)) - 0.5 * H(meanP)
+    where m_{i,c} = 0.5 * (P_{i,c} + meanP_c), evaluated over K-bin 1D marginal histograms.
+    """
+    C = hist_js.shape[0]
+    K = hist_js.shape[1]
+    inv_n = 1.0 / n_sub
+    h_mix_total = 0.0
+    for c in range(C):
+        pbar = sum_p[c] * inv_n
+        if pbar < 1e-12:
+            pbar_c = 1e-12
+        elif pbar > 1.0:
+            pbar_c = 1.0
+        else:
+            pbar_c = pbar
+        tmp[c] = pbar_c * np.log(pbar_c)
+
+        acc = 0.0
+        for k in range(K):
+            w = hist_js[c, k]
+            if w > 1e-12:
+                m = 0.5 * (grid[k] + pbar)
+                if m < 1e-12:
+                    m = 1e-12
+                elif m > 1.0:
+                    m = 1.0
+                acc -= w * m * np.log(m)
+        h_mix_total += acc * inv_n
+
+    h_mean = -_np_pairwise_sum(tmp, 0, C)
+    val = h_mix_total - 0.5 * (sum_s * inv_n) - 0.5 * h_mean
+    return val if val > 0.0 else 0.0
+
+
+@nb.njit(cache=True)
+def _feature_scores_js_nb(
+    xcol, hard_preds, P, sample_s, thr, t0, t1, n_classes,
+    weights, use_w, h_code, h_norm, s_norm, is_tuple, alpha,
+    min_samples_split, min_imp_dec, n_total, grid, out
+):
+    T = t1 - t0
+    n = xcol.shape[0]
+    K = grid.shape[0]
+    scale = K - 1
+    need_hard = h_code != HARD_NONE
+
+    bin_cnt = np.zeros(T + 1, dtype=np.int64)
+    hist_hard = np.zeros((T + 1, n_classes), dtype=np.int64) if need_hard else np.zeros((1, 1), dtype=np.int64)
+    hist_P = np.zeros((T + 1, n_classes), dtype=np.float64)
+    hist_s = np.zeros(T + 1, dtype=np.float64)
+    hist_js = np.zeros((T + 1, n_classes, K), dtype=np.float64)
+
+    for i in range(n):
+        x = xcol[i]
+        if x != x:
+            b = T
+        else:
+            b = _bin_of(thr, t0, t1, x)
+        bin_cnt[b] += 1
+        if need_hard:
+            hist_hard[b, hard_preds[i]] += 1
+        hist_s[b] += sample_s[i]
+        for c in range(n_classes):
+            p = P[i, c]
+            hist_P[b, c] += p
+            pos = p * scale
+            if pos <= 0.0:
+                hist_js[b, c, 0] += 1.0
+            elif pos >= scale:
+                hist_js[b, c, scale] += 1.0
+            else:
+                k0 = int(pos)
+                frac = pos - k0
+                hist_js[b, c, k0] += (1.0 - frac)
+                hist_js[b, c, k0 + 1] += frac
+
+    tot_hard = np.zeros(n_classes, dtype=np.int64)
+    left_hard = np.zeros(n_classes, dtype=np.int64)
+    right_hard = np.zeros(n_classes, dtype=np.int64)
+    if need_hard:
+        for b in range(T + 1):
+            for c in range(n_classes):
+                tot_hard[c] += hist_hard[b, c]
+
+    tot_P = np.zeros(n_classes, dtype=np.float64)
+    left_P = np.zeros(n_classes, dtype=np.float64)
+    right_P = np.zeros(n_classes, dtype=np.float64)
+    tot_s = 0.0
+    tot_js = np.zeros((n_classes, K), dtype=np.float64)
+    for b in range(T + 1):
+        tot_s += hist_s[b]
+        for c in range(n_classes):
+            tot_P[c] += hist_P[b, c]
+            for k in range(K):
+                v = hist_js[b, c, k]
+                if v != 0.0:
+                    tot_js[c, k] += v
+
+    tmp = np.empty(n_classes, dtype=np.float64)
+    # Compute parent impurity from the same histogram representation so trivial splits have exact 0 gain
+    parent_js = _js_impurity_from_hist_nb(tot_js, tot_P, tot_s, n, grid, tmp)
+    if not is_tuple:
+        parent_imp = parent_js
+    else:
+        parent_h = _hard_impurity_nb(tot_hard, weights, use_w, h_code, tmp) / h_norm
+        parent_imp = alpha * parent_h + (1.0 - alpha) * (parent_js / s_norm)
+
+    left_js = np.zeros((n_classes, K), dtype=np.float64)
+    right_js = tot_js.copy()
+    left_s = 0.0
+    nl = 0
+
+    for j in range(T):
+        nl += bin_cnt[j]
+        nr = n - nl
+        if need_hard:
+            for c in range(n_classes):
+                left_hard[c] += hist_hard[j, c]
+                right_hard[c] = tot_hard[c] - left_hard[c]
+        left_s += hist_s[j]
+        right_s = tot_s - left_s
+        for c in range(n_classes):
+            left_P[c] += hist_P[j, c]
+            right_P[c] = tot_P[c] - left_P[c]
+            for k in range(K):
+                v = hist_js[j, c, k]
+                if v != 0.0:
+                    left_js[c, k] += v
+                    rv = tot_js[c, k] - left_js[c, k]
+                    right_js[c, k] = rv if rv > 1e-12 else 0.0
+
+        if nl < min_samples_split or nr < min_samples_split:
+            out[t0 + j] = np.nan
+            continue
+
+        li_s = _js_impurity_from_hist_nb(left_js, left_P, left_s, nl, grid, tmp)
+        ri_s = _js_impurity_from_hist_nb(right_js, right_P, right_s, nr, grid, tmp)
+
+        if not is_tuple:
+            li = li_s
+            ri = ri_s
+        else:
+            li_h = _hard_impurity_nb(left_hard, weights, use_w, h_code, tmp) / h_norm
+            ri_h = _hard_impurity_nb(right_hard, weights, use_w, h_code, tmp) / h_norm
+            li = alpha * li_h + (1.0 - alpha) * (li_s / s_norm)
+            ri = alpha * ri_h + (1.0 - alpha) * (ri_s / s_norm)
+
+        cs = parent_imp - ((nl / n) * li + (nr / n) * ri)
+        if (n / n_total) * cs < min_imp_dec:
+            out[t0 + j] = np.nan
+        else:
+            out[t0 + j] = cs
+
+
+@nb.njit(cache=True)
+def node_scores_js_serial(
+    XT, hard_preds, P, sample_s, thr, offsets, n_classes,
+    weights, use_w, h_code, h_norm, s_norm, is_tuple, alpha,
+    min_samples_split, min_imp_dec, n_total, grid
+):
+    out = np.empty(thr.shape[0], dtype=np.float64)
+    for f in range(XT.shape[0]):
+        t0, t1 = offsets[f], offsets[f + 1]
+        if t1 > t0:
+            _feature_scores_js_nb(
+                XT[f], hard_preds, P, sample_s, thr, t0, t1, n_classes,
+                weights, use_w, h_code, h_norm, s_norm, is_tuple, alpha,
+                min_samples_split, min_imp_dec, n_total, grid, out
+            )
+    return out
+
+
+@nb.njit(cache=True, parallel=True)
+def node_scores_js_parallel(
+    XT, hard_preds, P, sample_s, thr, offsets, n_classes,
+    weights, use_w, h_code, h_norm, s_norm, is_tuple, alpha,
+    min_samples_split, min_imp_dec, n_total, grid
+):
+    out = np.empty(thr.shape[0], dtype=np.float64)
+    for f in nb.prange(XT.shape[0]):
+        t0, t1 = offsets[f], offsets[f + 1]
+        if t1 > t0:
+            _feature_scores_js_nb(
+                XT[f], hard_preds, P, sample_s, thr, t0, t1, n_classes,
+                weights, use_w, h_code, h_norm, s_norm, is_tuple, alpha,
+                min_samples_split, min_imp_dec, n_total, grid, out
+            )
+    return out
+
+
+@nb.njit(cache=True)
+def _js_bin_impurities_nb(P, sample_s, bin_idx, n_bins, ok_bins, grid):
+    """Fast O(N*C + B*C*K) Numba JS impurity per bin for adaptive step refinement."""
+    n = P.shape[0]
+    C = P.shape[1]
+    K = grid.shape[0]
+    scale = K - 1
+
+    bin_cnt = np.zeros(n_bins, dtype=np.int64)
+    hist_P = np.zeros((n_bins, C), dtype=np.float64)
+    hist_s = np.zeros(n_bins, dtype=np.float64)
+    hist_js = np.zeros((n_bins, C, K), dtype=np.float64)
+
+    for i in range(n):
+        b = bin_idx[i]
+        bin_cnt[b] += 1
+        hist_s[b] += sample_s[i]
+        for c in range(C):
+            p = P[i, c]
+            hist_P[b, c] += p
+            pos = p * scale
+            if pos <= 0.0:
+                hist_js[b, c, 0] += 1.0
+            elif pos >= scale:
+                hist_js[b, c, scale] += 1.0
+            else:
+                k0 = int(pos)
+                frac = pos - k0
+                hist_js[b, c, k0] += (1.0 - frac)
+                hist_js[b, c, k0 + 1] += frac
+
+    out = np.empty(ok_bins.shape[0], dtype=np.float64)
+    tmp = np.empty(C, dtype=np.float64)
+    for idx in range(ok_bins.shape[0]):
+        b = ok_bins[idx]
+        out[idx] = _js_impurity_from_hist_nb(hist_js[b], hist_P[b], hist_s[b], bin_cnt[b], grid, tmp)
+    return out
+
+
+###############################################################################
 ############## SUBCLASS REDEFINING ONLY SPLIT-SEARCH METHODS ##################
 ###############################################################################
 
 class ClassificationTreeNumba(_ClassificationTree, BaseTreeNumba):
 
+    _JS_GRID = np.ascontiguousarray(np.linspace(0.0, 1.0, JS_PROB_BINS), dtype=np.float64)
+
     def _sample_scalar_invariants(self, P: np.ndarray, soft_crit: str, eps: float = 1e-12) -> np.ndarray:
         """Compute per-sample scalar sufficient statistics for additive soft-label criteria."""
-        if soft_crit in ('mutual_info', 'kl'):
+        if soft_crit in ('mutual_info', 'kl', 'js'):
             return np.ascontiguousarray(entropy_vec(P, eps=eps, normalized=True), dtype=np.float64)
         if soft_crit == 'brier':
             return np.ascontiguousarray(np.sum(P ** 2, axis=1), dtype=np.float64)
@@ -376,6 +622,81 @@ class ClassificationTreeNumba(_ClassificationTree, BaseTreeNumba):
             d = kl(P, one_hot, eps=eps, normalized=True) if soft_crit == 'kl_perfect' else js_divergence(P, one_hot, eps=eps, normalized=True)
             return np.ascontiguousarray(d, dtype=np.float64)
         return np.empty(1, dtype=np.float64)
+
+    def _refine_step_bins(self,
+                        preds: np.ndarray,
+                        bin_idx: np.ndarray,
+                        edges: np.ndarray,
+                        criterium: str,
+                        min_bin: int = 10,
+                        score_mult: float = 1.0,
+                        support: str = "log",
+                        alpha: float = 0.5,
+                        eps: float = 1e-12,
+                        normalized: bool = True):
+        is_tuple = isinstance(criterium, tuple)
+        soft_crit = criterium[1] if is_tuple else criterium
+        if soft_crit != 'js':
+            return super()._refine_step_bins(
+                preds=preds,
+                bin_idx=bin_idx,
+                edges=edges,
+                criterium=criterium,
+                min_bin=min_bin,
+                score_mult=score_mult,
+                support=support,
+                alpha=alpha,
+                eps=eps,
+                normalized=normalized,
+            )
+
+        n_bins = len(edges) + 1
+        n_classes = len(self.target_names)
+        counts = np.bincount(bin_idx, minlength=n_bins)
+        ok = counts >= min_bin
+        if not np.any(ok):
+            return []
+
+        ok_bins = np.ascontiguousarray(np.where(ok)[0], dtype=np.int64)
+        ok_counts = counts[ok]
+        P = np.ascontiguousarray(preds if normalized else safe_normalize_probs(preds, eps=eps), dtype=np.float64)
+        sample_s = np.ascontiguousarray(entropy_vec(P, eps=eps, normalized=True), dtype=np.float64)
+        soft_imp = _js_bin_impurities_nb(P, sample_s, np.ascontiguousarray(bin_idx, dtype=np.int64), n_bins, ok_bins, self._JS_GRID)
+
+        if not is_tuple:
+            scores_ok = soft_imp
+        else:
+            hard_crit = criterium[0]
+            hard_preds = preds.ravel().astype(np.int64) if preds.ndim == 1 else np.argmax(preds, axis=1)
+            _, hard_preds = np.unique(hard_preds, return_inverse=True)
+            hist = np.bincount(
+                bin_idx * n_classes + hard_preds,
+                minlength=n_bins * n_classes
+            ).reshape(n_bins, n_classes)
+            probs = hist[ok] / ok_counts[:, None]
+            if hard_crit == 'gini':
+                hard_imp = np.sum(probs * (1.0 - probs), axis=1)
+                norm_hard = (1.0 - 1.0 / n_classes) if n_classes > 1 else 1.0
+            else:
+                p_clip = np.clip(probs, eps, 1.0)
+                hard_imp = -np.sum(p_clip * np.log(p_clip), axis=1) / _LOG2
+                norm_hard = np.log(n_classes) if n_classes > 1 else 1.0
+            scores_ok = alpha * (hard_imp / norm_hard) + (1.0 - alpha) * (soft_imp / _LOG2)
+
+        if support == "log":
+            scores_ok = scores_ok * np.log1p(ok_counts)
+        elif support == "sqrt":
+            scores_ok = scores_ok * np.sqrt(ok_counts)
+        elif support != "none":
+            raise ValueError(f"Unknown support='{support}'")
+
+        scores = np.full(n_bins, np.nan, dtype=float)
+        scores[ok] = scores_ok
+        valid = np.where(~np.isnan(scores))[0]
+        if valid.size == 0:
+            return []
+        med = np.nanmedian(scores[valid])
+        return valid[scores[valid] > (med * score_mult)].tolist()
 
     def execute_trial(self, dataset_idx: np.ndarray, step_info: dict, criterium: str = 'soft_log_loss', alpha: float = 0.5):
         n_classes = len(self.target_names)
@@ -409,7 +730,7 @@ class ClassificationTreeNumba(_ClassificationTree, BaseTreeNumba):
         soft_name = criterium[1] if is_tuple else (criterium if criterium != 'default' else 'soft_log_loss')
         sample_s = (
             self._sample_scalar_invariants(P, soft_name)
-            if s_code in (SOFT_MI_KL, SOFT_BRIER, SOFT_PERFECT)
+            if s_code in (SOFT_MI_KL, SOFT_BRIER, SOFT_PERFECT, SOFT_JS)
             else np.empty(1, dtype=np.float64)
         )
 
@@ -427,14 +748,24 @@ class ClassificationTreeNumba(_ClassificationTree, BaseTreeNumba):
         thr = np.concatenate(thr_list)
 
         # 4. Evaluate all (feature, threshold) candidates in a single Numba call
-        parent_imp = float(self._impurity_calculation(P, criterium=criterium, alpha=alpha))
-        kernel = node_scores_parallel if len(dataset_idx) > 20_000 else node_scores_serial
-        scores = kernel(
-            XT, hard_preds, P, sample_s, thr, offsets, n_classes,
-            weights, use_w, h_code, s_code, h_norm, s_norm, is_tuple, float(alpha),
-            parent_imp, int(self.min_samples_split), float(self.min_impurity_decrease),
-            len(self.dataset)
-        )
+        if s_code == SOFT_JS:
+            use_parallel = (len(dataset_idx) > 2_000 and XT.shape[0] >= 4)
+            kernel = node_scores_js_parallel if use_parallel else node_scores_js_serial
+            scores = kernel(
+                XT, hard_preds, P, sample_s, thr, offsets, n_classes,
+                weights, use_w, h_code, h_norm, s_norm, is_tuple, float(alpha),
+                int(self.min_samples_split), float(self.min_impurity_decrease),
+                len(self.dataset), self._JS_GRID
+            )
+        else:
+            parent_imp = float(self._impurity_calculation(P, criterium=criterium, alpha=alpha))
+            kernel = node_scores_parallel if len(dataset_idx) > 20_000 else node_scores_serial
+            scores = kernel(
+                XT, hard_preds, P, sample_s, thr, offsets, n_classes,
+                weights, use_w, h_code, s_code, h_norm, s_norm, is_tuple, float(alpha),
+                parent_imp, int(self.min_samples_split), float(self.min_impurity_decrease),
+                len(self.dataset)
+            )
         return self._select_best_split(thr_list, scores)
 
     def extract_domains(self, all_paths):
