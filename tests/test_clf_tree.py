@@ -133,6 +133,23 @@ class TestClassificationTree(unittest.TestCase):
             self.assertEqual(t_hard.target_probs.shape, (len(self.X), 3))
             self.assertEqual(len(t_hard.target_names), 3)
 
+    def test_clf_tree_numba_js_acceleration(self):
+        for crit in ['js', ('gini', 'js'), ('log_loss', 'js')]:
+            for adaptive in [False, True]:
+                t_base = ClassificationTree(model=self.model, dataset=self.X, targets=self.y, seed=42, use_logging=False)
+                t_numba = ClassificationTreeNumba(model=self.model, dataset=self.X, targets=self.y, seed=42, use_logging=False)
+
+                kw = dict(max_depth=4, n_steps='auto', adaptive=adaptive, criterium=crit, alpha=0.5, class_weights='balanced')
+                t_base.fit(**kw)
+                t_numba.fit(**kw)
+
+                # Quantized separable 1D histogram JS should closely match exact JS tree
+                preds_base = t_base.predict(self.X)
+                preds_numba = t_numba.predict(self.X)
+                agreement = float(np.mean(preds_base == preds_numba))
+                self.assertGreaterEqual(agreement, 0.95, f"Low prediction agreement ({agreement:.3f}) on {crit}, adaptive={adaptive}")
+                self.assertAlmostEqual(float(np.sum(t_numba.compute_feature_importance())), 1.0, places=6)
+
 
 if __name__ == '__main__':
     unittest.main()
